@@ -3,6 +3,10 @@ from pathlib import Path
 from datetime import datetime
 import pandas as pd
 from PIL import Image, ImageChops
+from pandas.tseries.holiday import (
+    AbstractHolidayCalendar, GoodFriday, Holiday, USLaborDay, USMartinLutherKingJr,
+    USMemorialDay, USPresidentsDay, USThanksgivingDay, nearest_workday, sunday_to_monday
+)
 
 BASE = Path(__file__).resolve().parent
 REPO_ROOT = BASE.parent
@@ -184,6 +188,41 @@ def identify_chart_images(paths):
     return {'sector_rs': sector[0], 'g10_proxy': g10[0]}
 
 
+class NYSEHolidays(AbstractHolidayCalendar):
+    """Regular full-day NYSE closures (one-off closures are not included)."""
+    rules = [
+        # When January 1 is a Saturday, the NYSE does not close on the Friday before.
+        Holiday('New Year', month=1, day=1, observance=sunday_to_monday),
+        USMartinLutherKingJr, USPresidentsDay, GoodFriday, USMemorialDay,
+        Holiday('Juneteenth', month=6, day=19, start_date='2022-06-19', observance=nearest_workday),
+        Holiday('Independence Day', month=7, day=4, observance=nearest_workday),
+        USLaborDay, USThanksgivingDay,
+        Holiday('Christmas', month=12, day=25, observance=nearest_workday),
+    ]
+
+
+def is_trading_day(day):
+    return day.weekday() < 5 and len(NYSEHolidays().holidays(day, day)) == 0
+
+
+def trading_date(export_date, saved_at=None):
+    """
+    The trading day an export belongs to, as YYYY-MM-DD.
+
+    Weekends, holidays and exports saved before the 9:30 New York open all
+    belong to the previous trading day. saved_at is a file timestamp (seconds).
+    """
+    day = pd.Timestamp(export_date)
+    if saved_at is not None:
+        ny = pd.Timestamp(saved_at, unit='s', tz='UTC').tz_convert('America/New_York')
+        # Ignore the clock if the file was copied or edited on some other day.
+        if ny.strftime('%Y-%m-%d') == export_date and (ny.hour, ny.minute) < (9, 30):
+            day -= pd.Timedelta(days=1)
+    while not is_trading_day(day):
+        day -= pd.Timedelta(days=1)
+    return day.strftime('%Y-%m-%d')
+
+
 def find_batch():
     found={}; dates={}
     for p in INCOMING.glob('*.csv'):
@@ -192,7 +231,8 @@ def find_batch():
             if m: found[k]=p; dates[k]=m.group(1); break
     if set(found)!=set(PATTERNS): return None, f'Waiting for CSVs ({len(found)}/5 found)'
     if len(set(dates.values()))!=1: return None, f'CSV dates do not match: {dates}'
-    date=next(iter(dates.values()))
+    exported=next(iter(dates.values()))
+    date=trading_date(exported, max(p.stat().st_mtime for p in found.values()))
     imgs=[p for p in INCOMING.iterdir() if p.is_file() and p.suffix.lower() in {'.png','.jpg','.jpeg','.webp'}]
     if len(imgs)<2: return None, 'Waiting for 2 screenshots'
     imgs=sorted(imgs,key=lambda p:p.stat().st_mtime,reverse=True)[:2]
@@ -259,6 +299,8 @@ def normalize_all_images():
 
 def ingest(batch):
     date,found,imgs=batch
+    exported=PATTERNS['luc'].search(found['luc'].name).group(1)
+    if exported!=date: print(f'Exported {exported}, labelled with its trading day: {date}', flush=True)
     for k,p in found.items(): shutil.copy2(p,LATEST/f'{k}.csv')
     ddir=IMAGES/date; ddir.mkdir(parents=True,exist_ok=True)
     for k,p in imgs.items():
