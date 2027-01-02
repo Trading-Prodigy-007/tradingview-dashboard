@@ -133,71 +133,55 @@ def identify_chart_images_by_content(paths):
         'g10_proxy': scored[1][1]
     }
 
-def title_text_score(path):
+def count_line_colors(path):
     """
-    Classify TradingView screenshots from the title rendered INSIDE the image.
+    Count the clearly distinct colors in a chart screenshot.
 
-    We inspect only the top-left title strip. After normalizing screenshot width,
-    "Sector RS Dashboard vs SPY" has a much larger light neutral-text footprint
-    than "G10 EL Proxy".
+    Sector RS Dashboard draws many differently colored lines; G10 EL Proxy only
+    draws blue/red. Each color must cover a minimum SHARE of the picture, so the
+    result does not depend on screenshot size, zoom or title rendering.
     """
     with Image.open(path) as im:
         rgb = im.convert('RGB')
+    rgb.thumbnail((900, 900), Image.Resampling.NEAREST)
+    hue, sat, val = rgb.convert('HSV').split()
 
-        target_w = 1800
-        if rgb.width != target_w:
-            target_h = max(1, round(rgb.height * target_w / rgb.width))
-            rgb = rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    counts = [0] * 12
+    for h, s, v in zip(hue.getdata(), sat.getdata(), val.getdata()):
+        if s >= 110 and v >= 110:
+            counts[h * 12 // 256] += 1
 
-        # TradingView title is in this top-left strip.
-        crop = rgb.crop((0, 0, 165, min(36, rgb.height)))
+    minimum = rgb.width * rgb.height * 0.0005
+    return sum(c >= minimum for c in counts)
 
-        score = 0
-        for r, g, b in crop.getdata():
-            mx = max(r, g, b)
-            mn = min(r, g, b)
-            chroma = mx - mn
 
-            # Count light gray/white title pixels; ignore colored values/background.
-            if mx >= 110 and chroma <= 48:
-                score += 1
-
-        return score
+# Across every archived screenshot: G10 has at most 2 colors, Sector RS at least 7.
+SECTOR_MIN_COLORS = 5
 
 
 def identify_chart_images(paths):
     """
-    Identify screenshots by the chart title INSIDE the image.
-    Filenames are ignored completely.
+    Tell the two screenshots apart by their line colors. Filenames are ignored.
 
-    If confidence is not strong enough, processing stops instead of guessing.
+    Stops instead of guessing unless there is exactly one of each chart.
     """
     paths = list(paths)
     if len(paths) != 2:
         raise ValueError("Expected exactly 2 chart screenshots")
 
-    scored = sorted(
-        ((title_text_score(p), p) for p in paths),
-        key=lambda x: x[0],
-        reverse=True
-    )
+    scored = [(count_line_colors(p), p) for p in paths]
+    sector = [p for n, p in scored if n >= SECTOR_MIN_COLORS]
+    g10 = [p for n, p in scored if n < SECTOR_MIN_COLORS]
 
-    high_score, sector_candidate = scored[0]
-    low_score, g10_candidate = scored[1]
-
-    # Validated on the user's actual two TradingView screenshots:
-    # Sector title score ~534, G10 ~233.
-    if high_score < 360 or low_score > 360 or (high_score - low_score) < 100:
-        details = ', '.join(f'{p.name}: title-score={s}' for s, p in scored)
+    if len(sector) != 1:
+        which = 'Sector RS Dashboard' if sector else 'G10 EL Proxy'
+        names = ' and '.join(p.name for p in paths)
         raise ValueError(
-            'Could not confidently identify the two TradingView screenshots '
-            'from their top-left titles. Refusing to guess. ' + details
+            f'Need one Sector RS and one G10 screenshot, but both look like {which}: '
+            f'{names}. Replace the wrong one in Incoming.'
         )
 
-    return {
-        'sector_rs': sector_candidate,
-        'g10_proxy': g10_candidate
-    }
+    return {'sector_rs': sector[0], 'g10_proxy': g10[0]}
 
 
 def find_batch():
